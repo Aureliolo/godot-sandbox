@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -58,9 +60,6 @@ static bool safegdscript_nominal_uses(godot::Object *,
 namespace riscv {
 extern std::unordered_map<std::string, std::function<uint64_t()>> global_singleton_list;
 
-// The largest number of elements a guest may ask an array-like Variant to hold. Godot
-// treats an allocation failure as fatal, so a length the guest invented has to be
-// rejected here rather than discovered when the allocator gives up.
 static constexpr int64_t MAX_ARRAY_ELEMENTS = 16'777'216;
 
 godot::Object *get_object_from_address(const Sandbox &emu, uint64_t addr) {
@@ -156,9 +155,7 @@ static inline void object_callp(godot::Object *obj, const Variant **args, int ar
 }
 
 // Scratch space for arguments that have to be materialized as real Variants.
-// godot::Variant has a non-trivial constructor and destructor, so an array of them
-// costs 8 constructions and 8 destructions per call even when nothing is passed.
-// This constructs exactly the slots that are used, and unwinds them on the way out.
+// godot::Variant has a non-trivial constructor and destructor
 template <unsigned CAPACITY>
 struct VariantScratchN {
 	static constexpr unsigned MAX = CAPACITY;
@@ -227,7 +224,6 @@ static inline godot::Object *class_instance_base(Sandbox &emu, const Variant &v)
 	if (variant_type(base) != Variant::OBJECT) {
 		return nullptr;
 	}
-	// Resolved the way an OBJECT argument is, so a restricted Sandbox still decides.
 	return get_object_from_address(emu,
 			Sandbox::object_handle_from_id(Sandbox::engine_object_id(base.operator godot::Object *())));
 }
@@ -525,6 +521,95 @@ static void check_signal_call(const Sandbox &emu, const Variant &signal_variant,
 	}
 }
 
+static int byte_array_objects_flag(std::string_view method) {
+	if (method == "decode_var" || method == "decode_var_size" || method == "has_encoded_var")
+		return 1;
+	if (method == "encode_var")
+		return 2;
+	return -1;
+}
+
+static void check_byte_array_call(const Sandbox &emu, std::string_view method,
+		const Variant **args, int argc) {
+	const int flag = byte_array_objects_flag(method);
+	if (LIKELY(flag < 0 || flag >= argc) || emu.is_fully_unrestricted())
+		return;
+	if (args[flag]->booleanize())
+		refuse_by_name("PackedByteArray objects refused under restrictions: ",
+				String::utf8(method.data(), method.size()));
+}
+
+static constexpr int ORDERED_NESTING_MAX = 100;
+
+/// @brief Array::operator< has no recursion limit
+class ArrayNesting {
+public:
+	bool exceeds(const Variant &value) { return height(value, 0) < 0; }
+
+private:
+	int height(const Variant &value, int depth) {
+		if (variant_type(value) != Variant::ARRAY)
+			return 0;
+		const Array &array = variant_container<Array>(value);
+		const int64_t size = array.size();
+		int64_t first = 0;
+		while (first < size && variant_type(array[first]) != Variant::ARRAY)
+			first++;
+		if (LIKELY(first == size))
+			return depth < ORDERED_NESTING_MAX ? 1 : -1;
+		const void *id = *reinterpret_cast<const void *const *>(
+				&reinterpret_cast<const GDNativeVariant *>(value._native_ptr())->value);
+		if (auto it = m_height.find(id); it != m_height.end())
+			return depth + it->second <= ORDERED_NESTING_MAX ? it->second : -1;
+		if (depth >= ORDERED_NESTING_MAX || !m_path.insert(id).second)
+			return -1;
+		int result = 1;
+		for (int64_t i = first; i < size; i++) {
+			const int child = height(array[i], depth + 1);
+			if (child < 0)
+				return -1;
+			result = std::max(result, child + 1);
+		}
+		m_path.erase(id);
+		m_height.emplace(id, result);
+		return result;
+	}
+
+	std::unordered_set<const void *> m_path;
+	std::unordered_map<const void *, int> m_height;
+};
+
+static void check_ordered(const Sandbox &emu, const Variant *const *values, int count, std::string_view what) {
+	if (LIKELY(emu.is_fully_unrestricted()))
+		return;
+	ArrayNesting nesting;
+	for (int i = 0; i < count; i++) {
+		if (nesting.exceeds(*values[i]))
+			refuse_by_name("Ordering of a cyclic or deeply nested Array refused under restrictions: ",
+					String::utf8(what.data(), what.size()));
+	}
+}
+
+static bool is_ordering_method(std::string_view method) {
+	return method == "sort" || method == "min" || method == "max" || method == "bsearch";
+}
+
+static void check_container_call(const Sandbox &emu, Variant::Type type, const Variant &self,
+		std::string_view method, const Variant **args, int argc) {
+	if (LIKELY(emu.is_fully_unrestricted()))
+		return;
+	// duplicate_deep() defaults to RESOURCE_DEEP_DUPLICATE_INTERNAL (only NONE avoids Resources)
+	if (method == "duplicate_deep" && (argc < 1 || args[0]->operator int64_t() != 0))
+		refuse_by_name("Resource duplication refused under restrictions: ",
+				String::utf8(method.data(), method.size()));
+	if (is_ordering_method(method)) {
+		// Dictionary::sort() orders its keys
+		const Variant keys = type == Variant::DICTIONARY ? Variant(variant_container<Dictionary>(self).keys()) : Variant();
+		const Variant *values[] = { type == Variant::DICTIONARY ? &keys : &self, argc > 0 ? args[0] : &keys };
+		check_ordered(emu, values, method == "bsearch" ? 2 : 1, method);
+	}
+}
+
 static void check_callable_create(const Sandbox &emu, const Variant &target, const Variant &name_arg) {
 	const String name = name_arg;
 	switch (variant_type(target)) {
@@ -536,6 +621,19 @@ static void check_callable_create(const Sandbox &emu, const Variant &target, con
 			const CharString utf8 = name.utf8();
 			check_signal_call(emu, target, std::string_view(utf8.get_data(), utf8.length()), nullptr, 0);
 		} break;
+		case Variant::PACKED_BYTE_ARRAY: {
+			const CharString utf8 = name.utf8();
+			if (byte_array_objects_flag(std::string_view(utf8.get_data(), utf8.length())) >= 0)
+				refuse_by_name("PackedByteArray objects refused under restrictions: ", name);
+		} break;
+		case Variant::ARRAY:
+		case Variant::DICTIONARY:
+			if (name == "duplicate_deep")
+				refuse_by_name("Resource duplication refused under restrictions: ", name);
+			// The Array can change after the Callable is made, so ordering is refused outright
+			if (is_ordering_method(name.utf8().get_data()))
+				refuse_by_name("Ordering method reference refused under restrictions: ", name);
+			break;
 		default:
 			break;
 	}
@@ -577,6 +675,10 @@ static inline void variant_or_object_call(Sandbox &emu, Variant *vcall,
 
 	if (UNLIKELY(vtype == Variant::SIGNAL)) {
 		check_signal_call(emu, *vcall, method_name, argptrs, argc);
+	} else if (UNLIKELY(vtype == Variant::PACKED_BYTE_ARRAY)) {
+		check_byte_array_call(emu, method_name, argptrs, argc);
+	} else if (vtype == Variant::ARRAY || vtype == Variant::DICTIONARY) {
+		check_container_call(emu, vtype, *vcall, method_name, argptrs, argc);
 	}
 
 	GDExtensionCallError error;
@@ -1009,6 +1111,41 @@ static double utility_math_op(Utility_Op op, const double args[8]) {
 	throw std::runtime_error("Invalid utility operation: " + std::to_string(int(op)));
 }
 
+static bool variant_holds_object(const Variant &value, int depth = 0) {
+	switch (variant_type(value)) {
+		case Variant::OBJECT:
+			return value.get_validated_object() != nullptr;
+		case Variant::ARRAY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Array array = value;
+			for (int64_t i = 0; i < array.size(); i++) {
+				if (variant_holds_object(array[i], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		case Variant::DICTIONARY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Dictionary dict = value;
+			const Array keys = dict.keys();
+			for (int64_t i = 0; i < keys.size(); i++) {
+				const Variant key = keys[i];
+				if (variant_holds_object(key, depth + 1) || variant_holds_object(dict[key], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+static bool text_may_construct(const String &text) {
+	return text.contains("Object") || text.contains("Resource");
+}
+
 // Godot's len(): the number of elements, for the Variants that have one.
 static int64_t utility_len(const Variant &value) {
 	const Variant::Type type = variant_type(value);
@@ -1209,14 +1346,22 @@ APICALL(api_utility) {
 					PENALIZE(20'000);
 					vres->create(emu, UtilityFunctions::hash(*arg(0)));
 					break;
-				case Utility_Op::VAR_TO_STR:
+				case Utility_Op::VAR_TO_STR: {
 					PENALIZE(50'000);
-					vres->create(emu, UtilityFunctions::var_to_str(*arg(0)));
+					BorrowedVariant value = arg(0);
+					if (UNLIKELY(!emu.is_fully_unrestricted()) && variant_holds_object(*value))
+						throw std::runtime_error("utility(): var_to_str() of an Object is refused under restrictions");
+					vres->create(emu, UtilityFunctions::var_to_str(*value));
 					break;
-				case Utility_Op::STR_TO_VAR:
+				}
+				case Utility_Op::STR_TO_VAR: {
 					PENALIZE(50'000);
-					vres->create(emu, UtilityFunctions::str_to_var(*arg(0)));
+					const String text = *arg(0);
+					if (UNLIKELY(!emu.is_fully_unrestricted()) && text_may_construct(text))
+						throw std::runtime_error("utility(): str_to_var() of an Object or Resource is refused under restrictions");
+					vres->create(emu, UtilityFunctions::str_to_var(text));
 					break;
+				}
 				case Utility_Op::VAR_TO_BYTES:
 					PENALIZE(50'000);
 					vres->create(emu, UtilityFunctions::var_to_bytes(*arg(0)));
@@ -1571,6 +1716,11 @@ APICALL(api_veval) {
 
 	const BorrowedVariant a(emu, *ap);
 	const BorrowedVariant b(emu, *bp);
+	if (op >= Variant::OP_LESS && op <= Variant::OP_GREATER_EQUAL &&
+			variant_type(*a) == Variant::ARRAY && variant_type(*b) == Variant::ARRAY) {
+		const Variant *operands[] = { &*a, &*b };
+		check_ordered(emu, operands, 2, "Variant::evaluate");
+	}
 
 	// Shifting two integers. Variant::evaluate() refuses a negative operand,
 	// but it is not the path GDScript runs: with the types known the engine
@@ -2139,6 +2289,8 @@ APICALL(api_vclone) {
 	if (vret_addr != 0) {
 		// Find scoped Variant and clone it.
 		const Variant &var = get_scoped_variant_or_throw(emu, vp->v.i, "Variant::clone");
+		if (UNLIKELY(variant_type(var) == Variant::OBJECT) && !emu.is_fully_unrestricted())
+			throw std::runtime_error("Variant::clone(): duplicating an Object is refused under restrictions");
 		const unsigned index = emu.create_scoped_variant(var.duplicate());
 		// Duplicate the Variant and store the index in the guest memory.
 		GuestVariant *vret = machine.memory.memarray<GuestVariant>(vret_addr, 1);
@@ -3433,9 +3585,12 @@ APICALL(api_array_ops) {
 		case Array_Op::CLEAR:
 			array.clear();
 			break;
-		case Array_Op::SORT:
+		case Array_Op::SORT: {
+			const Variant *values[] = { &var_array };
+			check_ordered(emu, values, 1, "Array::sort");
 			array.sort();
 			break;
+		}
 		case Array_Op::FETCH_TO_VECTOR: {
 			CppVector<GuestVariant> *vec = machine.memory.memarray<CppVector<GuestVariant>>(vaddr, 1);
 			vec->resize(machine, array.size());
